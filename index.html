@@ -2445,6 +2445,7 @@ const LS={get(k,d){try{return JSON.parse(localStorage.getItem('nt_'+k))??d}catch
 
 /* ===== Kho dữ liệu: cùng một giao diện cho bản dùng thử (trên máy) và Firebase =====
    ops: {t:'set'|'upd'|'del', c:bộ sưu tập, id, d:dữ liệu}; trong 'upd' khóa có thể là đường dẫn 'lots.K.qty', giá trị có thể là inc(n) */
+function apDung(x,d){for(const[p,v]of Object.entries(d)){const a=p.split('.'),l=a.pop();let q=x;for(const s of a)q=q[s]??={};q[l]=v&&v.__inc!=null?(q[l]||0)+v.__inc:structuredClone(v)}return x}
 class KhoMay{
   constructor(){this.m={};this.w=[];this.ten='may'}
   async mo(){
@@ -2459,7 +2460,7 @@ class KhoMay{
       if(o.t=='del')delete col[o.id];
       else if(o.t=='set')col[o.id]=structuredClone(o.d);
       else{if(!col[o.id])throw Error('Không tìm thấy '+k);const x=structuredClone(col[o.id]);
-        for(const[p,v]of Object.entries(o.d)){const a=p.split('.'),l=a.pop();let q=x;for(const s of a)q=q[s]??={};q[l]=v&&v.__inc!=null?(q[l]||0)+v.__inc:structuredClone(v)}
+        apDung(x,o.d);
         col[o.id]=x}
     }
     const tx=this.idb.transaction('d','readwrite'),st=tx.objectStore('d');
@@ -2479,25 +2480,72 @@ class KhoFire{
   constructor(cfg){this.cfg=cfg;this.ten='firebase';this.cho=0}
   async mo(){
     this.app=firebase.initializeApp(this.cfg);this.auth=firebase.auth();this.db=firebase.firestore();
-    this.db.settings({ignoreUndefinedProperties:true,cacheSizeBytes:firebase.firestore.CACHE_SIZE_UNLIMITED,merge:true});
+    this.db.settings({ignoreUndefinedProperties:true,cacheSizeBytes:104857600,merge:true});
     try{await this.db.enablePersistence({synchronizeTabs:true})}catch(e){console.warn('Không bật được bộ nhớ ngoại tuyến',e.code)}
+    await this.moSo();
   }
   watch(c,cb){return this.db.collection(c).onSnapshot(s=>cb(s.docs.map(d=>({...d.data(),id:d.id}))),e=>toast('Không đọc được '+c+': '+e.code,1))}
   _d(d){const o={};for(const[k,v]of Object.entries(d))o[k]=v&&v.__inc!=null?firebase.firestore.FieldValue.increment(v.__inc):v;return o}
   // Mất mạng: Firestore ghi vào máy ngay và tự gửi khi có mạng, nên chỉ chờ máy chủ khi cho=true
   async commit(ops,cho){
-    const b=this.db.batch();
-    for(const o of ops){const r=this.db.collection(o.c).doc(o.id);o.t=='del'?b.delete(r):o.t=='set'?b.set(r,o.d):b.update(r,this._d(o.d))}
+    const b=this.db.batch(),FV=firebase.firestore.FieldValue,ph=ops.filter(o=>o.c=='phieu');
+    for(const o of ops){const r=this.db.collection(o.c).doc(o.id);let d=o.t=='upd'?this._d(o.d):o.d;
+      // 'sua' là giờ máy chủ lúc chứng từ đổi, để máy khác biết phần nào cần tải. Riêng 'ret' thì người bán không được ghi thêm trường khác
+      if(o.c=='phieu'&&o.t!='del'&&!(o.t=='upd'&&Object.keys(o.d).every(k=>k.startsWith('ret.'))))d={...d,sua:FV.serverTimestamp()};
+      o.t=='del'?b.delete(r):o.t=='set'?b.set(r,d):b.update(r,d)}
     this.cho++;dongBo();
     const p=b.commit().finally(()=>{this.cho--;dongBo()});
-    if(cho)return p;
-    p.catch(e=>{console.error(e);toast(e.code=='permission-denied'?'Máy chủ từ chối: tài khoản không đủ quyền, thao tác vừa rồi KHÔNG được lưu':'Lưu lên Firebase lỗi: '+(e.code||e.message),1)});
+    // Hóa đơn gửi đi trước, sổ trên máy ghi sau, để không phải chờ khi máy đang tải báo cáo lớn
+    if(ph.length){this.ghiSo(ph).catch(e=>console.warn('sổ máy',e));const rt=ph.filter(o=>o.t=='upd'&&Object.keys(o.d).some(k=>k.startsWith('ret.')));if(rt.length)p.then(()=>this.goSo(rt),()=>{})}
+    if(cho)return p.catch(e=>{if(ph.length)this.goSo(ph);throw e});
+    p.catch(e=>{console.error(e);if(ph.length)this.goSo(ph);toast(e.code=='permission-denied'?'Máy chủ từ chối: tài khoản không đủ quyền, thao tác vừa rồi KHÔNG được lưu':'Lưu lên Firebase lỗi: '+(e.code||e.message),1)});
   }
   _r(s){return s.docs.map(d=>({...d.data(),id:d.id})).sort((x,y)=>y.ts-x.ts)}
-  async phieu(a,b){return this._r(await this.db.collection('phieu').where('ts','>=',a).where('ts','<=',b).get())}
+  /* Sổ chứng từ trên máy: tải mỗi chứng từ một lần, những lần sau chỉ hỏi máy chủ phần vừa thêm hoặc sửa.
+     mt.tu: đã có đủ từ thời điểm này · mt.sua: mốc giờ máy chủ của lần đổi mới nhất đã nhận · mt.ngay: ngày soát lại gần nhất */
+  async moSo(){
+    this.so=null;this.mt={};this.khoa=Promise.resolve();
+    try{this.so=await new Promise((ok,no)=>{const r=indexedDB.open('nt_so_'+(this.cfg.so||this.cfg.projectId),1);r.onupgradeneeded=()=>{r.result.createObjectStore('p',{keyPath:'id'}).createIndex('ts','ts');r.result.createObjectStore('m')};r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});await this._doc()}
+    catch(e){console.warn('Không mở được sổ trên máy',e);this.so=null}
+  }
+  _yc(r){return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)})}
+  async _doc(){this.mt=await this._yc(this.so.transaction('m').objectStore('m').get('mt'))||{}}
+  _luu(ds,mt,xoa=[]){return new Promise((ok,no)=>{const t=this.so.transaction(['p','m'],'readwrite'),p=t.objectStore('p');for(const{sua,...d}of ds)p.put(d);for(const i of xoa)p.delete(i);if(mt)t.objectStore('m').put(mt,'mt');t.oncomplete=ok;t.onerror=t.onabort=()=>no(t.error)})}
+  _so(id){return this._yc(this.so.transaction('p').objectStore('p').get(id))}
+  _xep(f){const p=this.khoa.then(f);this.khoa=p.catch(()=>{});return p}
+  ghiSo(ph){return this.so?this._xep(async()=>{const m=new Map(),x=[];for(const o of ph){if(o.t=='del'){x.push(o.id);continue}if(o.t=='set'){m.set(o.id,{...structuredClone(o.d),id:o.id});continue}const c=m.get(o.id)||await this._so(o.id);if(c)m.set(o.id,apDung(c,o.d))}await this._luu([...m.values()],null,x)}):Promise.resolve()}
+  // Máy chủ từ chối: trả sổ trên máy về đúng bản của máy chủ
+  goSo(ph){if(!this.so)return;S.cache=null;return this._xep(async()=>{for(const id of new Set(ph.map(o=>o.id))){const d=await this.db.collection('phieu').doc(id).get();d.exists?await this._luu([{...d.data(),id}]):await this._luu([],null,[id])}}).catch(()=>{})}
+  async _tai(q){return(await q.get({source:'server'})).docs.map(d=>({...d.data(),id:d.id}))}
+  async _dongBoSo(a){
+    await this._doc();const C=this.db.collection('phieu'),TS=firebase.firestore.Timestamp,mt={...this.mt},m=new Map(),nhan=ds=>{for(const d of ds){m.set(d.id,d);const t=d.sua?.toMillis?.();if(t>(mt.sua||0))mt.sua=t}};
+    const hn=ngay(Date.now()),dauTien=mt.tu==null;
+    if(dauTien)nhan(await this._tai(C.where('ts','>=',a)));
+    else{
+      const sua0=mt.sua||0;if(a<mt.tu)nhan(await this._tai(C.where('ts','>=',a).where('ts','<',mt.tu)));
+      if(mt.ngay!=hn)nhan(await this._tai(C.where('ts','>=',Math.max(a<mt.tu?a:mt.tu,dau(congNgay(hn,-1))))));   // mỗi ngày soát lại từ hôm qua
+      nhan(await this._tai(C.where('sua','>',TS.fromMillis(Math.max(0,sua0-60000)))));                        // lùi 1 phút phòng ghi chen nhau
+      // Phiếu trả làm đổi hóa đơn gốc mà không có mốc 'sua', nên lấy lại hóa đơn gốc
+      for(const id of new Set([...m.values()].filter(d=>d.type=='TRA'&&d.ref).map(d=>d.ref)))if(!m.has(id)||!m.get(id).ret){const d=await C.doc(id).get();if(d.exists)m.set(id,{...d.data(),id})}
+    }
+    mt.tu=Math.min(mt.tu??Infinity,a);mt.ngay=hn;await this._luu([...m.values()],mt);this.mt=mt;
+  }
+  async phieu(a,b){
+    if(!this.so)return this._r(await this.db.collection('phieu').where('ts','>=',a).where('ts','<=',b).get());
+    return this._xep(async()=>{
+      let mat=!navigator.onLine;if(!mat)try{await this._dongBoSo(a)}catch(e){if(e.code!='unavailable')throw e;mat=true}
+      if(mat)toast(this.mt.tu!=null&&this.mt.tu<=a?'Đang mất mạng: chưa có hóa đơn mới từ máy khác':'Đang mất mạng: số liệu kỳ này có thể thiếu',1);
+      const ds=await this._yc(this.so.transaction('p').objectStore('p').index('ts').getAll(IDBKeyRange.bound(a,b)));return ds.reverse()})
+  }
+  // Số ngày trong kỳ phải tải từ máy chủ vì chưa có trong máy
+  ngayThieu(a){return Math.max(0,Math.round((Math.min(this.mt?.tu??Date.now(),Date.now())-a)/864e5))}
   async phieuCua(f,v){return this._r(await this.db.collection('phieu').where(f,f=='pids'?'array-contains':'==',v).get())}
-  async mot(id){const d=await this.db.collection('phieu').doc(id).get();return d.exists?{...d.data(),id}:undefined}
-  async het(c){return(await this.db.collection(c).get()).docs.map(d=>({...d.data(),id:d.id}))}
+  async mot(id){
+    if(navigator.onLine||!this.so)try{const d=await this.db.collection('phieu').doc(id).get();if(d.exists)return{...d.data(),id}}catch(e){if(!this.so||e.code!='unavailable')throw e}
+    return this.so?this._so(id):undefined}
+  async xoaSo(){await this._xep(()=>new Promise((ok,no)=>{const t=this.so.transaction(['p','m'],'readwrite');t.objectStore('p').clear();t.objectStore('m').clear();t.oncomplete=ok;t.onerror=()=>no(t.error)}));this.mt={};S.cache=null}
+  async het(c){if(c=='phieu'&&this.so){if(!navigator.onLine)throw Error('Cần có mạng để lấy đủ chứng từ');return this.phieu(0,9e15)}
+    return(await this.db.collection(c).get()).docs.map(d=>({...d.data(),id:d.id}))}
 }
 
 /* ===== Trạng thái ===== */
@@ -2634,7 +2682,7 @@ A.di=e=>{S.v=e.dataset.v;khung();ve();scrollTo(0,0)};
 document.addEventListener('click',e=>{const t=e.target.closest('[data-a]');if(t&&!t.disabled)chay(A[t.dataset.a],t,e)});
 document.addEventListener('input',e=>{const t=e.target;if(t.classList.contains('m')&&!/[,-]/.test(t.value)){const r=t.value.length-t.selectionEnd,d=t.value.replace(/\D/g,'');t.value=d?tien(+d):'';const p=Math.max(0,t.value.length-r);t.setSelectionRange(p,p)}if(t.dataset.i)chay(I[t.dataset.i],t,e)});
 document.addEventListener('change',e=>{const t=e.target;if(t.dataset.c)chay(I[t.dataset.c],t,e)});
-document.addEventListener('focusin',e=>{if(e.target.matches('input.m,input.q'))setTimeout(()=>e.target.select?.(),0)});
+document.addEventListener('focusin',e=>{if(e.target.matches('input.m,input.q'))setTimeout(()=>{if(document.activeElement==e.target)e.target.select()},0)});
 async function chay(f,...a){try{await f?.(...a)}catch(e){console.error(e);toast(e.message||String(e),1)}}
 function hop(td,bd,ft='',c=''){const d=document.createElement('div');d.className='mo';d.innerHTML=`<div class="md ${c}" role="dialog" aria-modal="true"><header>${esc(td)}<button class="x" data-a="dong" aria-label="Đóng">✕</button></header><div class="bd">${bd}</div>${ft?`<footer>${ft}</footer>`:''}</div>`;$('#hop').append(d);setTimeout(()=>d.querySelector('[autofocus]')?.focus(),30);return d}
 const dong=()=>{const d=$('#hop').lastElementChild;d?._ko?.();d?.remove()};A.dong=dong;
@@ -2815,7 +2863,7 @@ A.luuSP=async e=>{
   dong();toast('Đã lưu '+d.name);if(S.v=='hh')veDS();
 };
 const huong=(d,l)=>LOAI[d.type][2]*goc(l);
-A.theKho=async e=>{const p=S.sp.get(e.dataset.id),ds=await K.phieuCua('pids',p.id);let t=p.stock;const r=ds.map(d=>{const q=d.st=='huy'?0:sum(d.lines.filter(l=>l.pid==p.id),l=>huong(d,l)),s=t;t=r4(t-q);return`<tr class="k" data-a="moPhieu" data-id="${d.id}"><td class="nw">${gio(d.ts)}</td><td>${LOAI[d.type][1]}${d.st=='huy'?' <span class="tag b">Đã hủy</span>':''}</td><td class="nw">${d.id}</td><td>${esc(d.partner?.name||d.note||'')}</td><td class="r ${q<0?'bad':'okc'}">${q>0?'+':''}${sl(q)}</td><td class="r">${sl(s)}</td></tr>`});hop('Thẻ kho: '+p.name,bang([['Thời gian'],['Loại'],['Chứng từ'],['Đối tác / ghi chú'],['Thay đổi','r'],['Tồn sau','r']],r),'','w')};
+A.theKho=async e=>{const p=S.sp.get(e.dataset.id),du=!!e.dataset.du,ds=du?await K.phieuCua('pids',p.id):(await K.phieu(dau(congNgay(nay(),-29)),9e15)).filter(d=>d.pids?.includes(p.id));let t=p.stock;const r=ds.map(d=>{const q=d.st=='huy'?0:sum(d.lines.filter(l=>l.pid==p.id),l=>huong(d,l)),s=t;t=r4(t-q);return`<tr class="k" data-a="moPhieu" data-id="${d.id}"><td class="nw">${gio(d.ts)}</td><td>${LOAI[d.type][1]}${d.st=='huy'?' <span class="tag b">Đã hủy</span>':''}</td><td class="nw">${d.id}</td><td>${esc(d.partner?.name||d.note||'')}</td><td class="r ${q<0?'bad':'okc'}">${q>0?'+':''}${sl(q)}</td><td class="r">${sl(s)}</td></tr>`});if(du)dong();hop('Thẻ kho: '+p.name,`<div class="mut" style="margin-bottom:8px">${du?'Toàn bộ':'30 ngày gần nhất'}</div>`+bang([['Thời gian'],['Loại'],['Chứng từ'],['Đối tác / ghi chú'],['Thay đổi','r'],['Tồn sau','r']],r),du?'':`<button data-a="theKho" data-du="1" data-id="${esc(p.id)}">Xem toàn bộ</button>`,'w')};
 A.xuatDM=()=>{
   const ds=[...S.sp.values()],mx=Math.max(0,...ds.map(p=>lo(p).length)),cot=['Loại hàng','Nhóm hàng(3 Cấp)','Mã hàng','Mã vạch','Tên hàng','Số đăng ký','Hoạt chất','Hàm lượng','Hãng sản xuất','Nước sản xuất','Quy cách đóng gói','Đường dùng','Thuốc kê đơn','Giá bán','Giá vốn','Tồn kho','Tồn nhỏ nhất','Tồn lớn nhất','ĐVT','Mã ĐVT Cơ bản','Quy đổi','Đang kinh doanh','Vị trí'];
   for(let i=1;i<=mx;i++)cot.push('Lô '+i,'Hạn sử dụng '+i,'Tồn '+i);
@@ -2886,7 +2934,7 @@ I.ckq=t=>{const q=kd(t.value),r=[...S.dt.values()].filter(d=>d.type==t.dataset.t
 const ganDT=(t,id)=>{if(t=='NK'&&nkCho)return chay(suaNK,nkCho,id);const o=cbO(t);if(o.go)delete o.go[t];if(t=='NK'){H().nk=id;luuGio();S.v=='ban'&&veTT()}else if(t=='KH'){H().kh=id;luuGio();S.v=='ban'&&veTT()}else{N.ncc=id;S.v=='nhap'&&veNT();luuN()}};
 A.ckChon=e=>{dong();ganDT(e.dataset.t,e.dataset.id)};A.ckMoi=e=>{const n=$('[data-i=ckq]').value,t=e.dataset.t;dong();xongDT=id=>ganDT(t,id);const so=/^\d{6,}$/.test(n);A.suaDT({dataset:{t,name:so?'':n}});if(so)$('[name=phone]').value=n};
 async function suaNK(ma,id){const k=S.dt.get(id);await K.commit([{t:'upd',c:'phieu',id:ma,d:{nk:{id:k.id,name:k.name}}}]);S.cache=null;$('#hop').innerHTML='';toast('Đã ghi người kê cho '+ma);ve()}
-A.moDT=async e=>{const d=S.dt.get(e.dataset.id);if(d.type=='NK'){const ds=await K.phieuCua('nk.id',d.id),x=banTrong(ds);return hop('Người kê: '+d.name,`<div class="mut" style="margin-bottom:10px">${esc([d.addr,d.phone,d.note].filter(Boolean).join(' · '))}</div><div class="grid g2" style="margin-bottom:12px">${so('Số hóa đơn',x.filter(p=>p.type=='BAN').length)}${so('Doanh thu thuần',tien(sum(x,doanhThu)))}</div>${bangPhieu(ds.slice(0,200))}`,`<button data-a="suaDT" data-id="${d.id}">Sửa thông tin</button>`,'w')}constds=await K.phieuCua('partner.id',d.id),ten=d.type=='KH';hop(d.name,`<div class="mut" style="margin-bottom:10px">${esc([d.phone,d.addr,d.note].filter(Boolean).join(' · '))}</div><div class="grid g3" style="margin-bottom:12px"><div class="card st"><span class="mut">${ten?'Khách đang nợ':'Mình đang nợ'}</span><b class="${d.debt>0?'bad':''}">${tien(d.debt)}</b></div><div class="card st"><span class="mut">${ten?'Tổng mua':'Tổng nhập'}</span><b>${tien(sum(ds.filter(x=>x.st!='huy'),x=>ten?doanhThu(x):x.type=='NHAP'?x.total:0))}</b></div><div class="card st"><span class="mut">Số chứng từ</span><b>${ds.length}</b></div></div>${bangPhieu(ds.slice(0,200))}`,`<button data-a="suaDT" data-id="${d.id}">Sửa thông tin</button>${ten||ql()?`<button class="p" data-a="thuChi" data-v="${ten?'THU':'CHI'}" data-id="${d.id}">${ten?'Thu nợ':'Trả nợ'}</button>`:''}`,'w')};
+A.moDT=async e=>{const d=S.dt.get(e.dataset.id);if(d.type=='NK'){const ds=(await K.phieu(dau(congNgay(nay(),-29)),9e15)).filter(x=>x.nk?.id==d.id),x=banTrong(ds);return hop('Người kê: '+d.name,`<div class="mut" style="margin-bottom:10px">${esc([d.addr,d.phone,d.note].filter(Boolean).join(' · '))}${d.addr||d.phone||d.note?' · ':''}30 ngày gần nhất</div><div class="grid g2" style="margin-bottom:12px">${so('Số hóa đơn',x.filter(p=>p.type=='BAN').length)}${so('Doanh thu thuần',tien(sum(x,doanhThu)))}</div>${bangPhieu(ds.slice(0,200))}`,`<button data-a="suaDT" data-id="${d.id}">Sửa thông tin</button>`,'w')}constds=await K.phieuCua('partner.id',d.id),ten=d.type=='KH';hop(d.name,`<div class="mut" style="margin-bottom:10px">${esc([d.phone,d.addr,d.note].filter(Boolean).join(' · '))}</div><div class="grid g3" style="margin-bottom:12px"><div class="card st"><span class="mut">${ten?'Khách đang nợ':'Mình đang nợ'}</span><b class="${d.debt>0?'bad':''}">${tien(d.debt)}</b></div><div class="card st"><span class="mut">${ten?'Tổng mua':'Tổng nhập'}</span><b>${tien(sum(ds.filter(x=>x.st!='huy'),x=>ten?doanhThu(x):x.type=='NHAP'?x.total:0))}</b></div><div class="card st"><span class="mut">Số chứng từ</span><b>${ds.length}</b></div></div>${bangPhieu(ds.slice(0,200))}`,`<button data-a="suaDT" data-id="${d.id}">Sửa thông tin</button>${ten||ql()?`<button class="p" data-a="thuChi" data-v="${ten?'THU':'CHI'}" data-id="${d.id}">${ten?'Thu nợ':'Trả nợ'}</button>`:''}`,'w')};
 A.thuChi=e=>{const t=e.dataset.v,d=S.dt.get(e.dataset.id);hop((t=='THU'?'Phiếu thu':'Phiếu chi')+(d?': '+d.name:''),`<div class="grid g2">${F('st','Số tiền *',d?.debt>0?tien(d.debt):'','class="m" inputmode="numeric" autofocus')}<label class="f"><span>Hình thức</span><select name="pay"><option value="cash">Tiền mặt<option value="bank">Chuyển khoản</select></label></div><div style="margin-top:12px">${F('note','Nội dung',d?(t=='THU'?'Thu nợ khách':'Trả nợ nhà cung cấp'):'')}</div>${d?'':'<div class="sm mut" style="margin-top:8px">Dùng cho khoản ngoài bán và nhập hàng, như tiền điện, thuê nhà, lương.</div>'}`,`<button data-a="dong">Hủy</button><button class="p" data-a="luuTC" data-v="${t}" data-id="${d?.id||''}">Lưu phiếu</button>`)};
 A.luuTC=async e=>{const x=lay(e.closest('.md')),st=pM(x.st),d=S.dt.get(e.dataset.id);if(!(st>0))throw Error('Số tiền phải lớn hơn 0');if(d&&st>Math.max(0,d.debt||0)+.5&&!await hoi(`Số tiền lớn hơn công nợ hiện tại (${tien(d.debt)}).`,'Vẫn lưu'))return;const p=await ghi(taoPhieu(e.dataset.v,{total:st,paid:st,pay:x.pay,note:x.note,partner:d?{id:d.id,name:d.name,phone:d.phone||''}:null,dd:d?-st:0}));$('#hop').innerHTML='';toast('Đã lưu '+p.code);ve()};
 
@@ -2896,8 +2944,8 @@ const KY=[['nay','Hôm nay'],['qua','Hôm qua'],['7','7 ngày'],['thang','Tháng
 function dat(o,k){const n=nay();if(k=='nay')o.a=o.b=n;if(k=='qua')o.a=o.b=congNgay(n,-1);if(k=='7'){o.a=congNgay(n,-6);o.b=n}if(k=='thang'){o.a=n.slice(0,8)+'01';o.b=n}if(k=='truoc'){o.b=congNgay(n.slice(0,8)+'01',-1);o.a=o.b.slice(0,8)+'01'}if(k=='quy'){const m=+n.slice(5,7);o.a=n.slice(0,5)+p2(m-(m-1)%3)+'-01';o.b=n}if(k=='nam'){o.a=n.slice(0,5)+'01-01';o.b=n}o.k=k}
 const chonKy=(o,id)=>`<div class="tabs">${KY.map(k=>`<button data-a="ky" data-o="${id}" data-v="${k[0]}" class="${o.k==k[0]?'on':''}">${k[1]}</button>`).join('')}</div><input type="date" data-c="kyA" data-o="${id}" value="${o.a}" aria-label="Từ ngày"><input type="date" data-c="kyB" data-o="${id}" value="${o.b}" aria-label="Đến ngày">`;
 const OB=()=>({hd:HD,bc:R});A.ky=e=>{dat(OB()[e.dataset.o],e.dataset.v);ve()};I.kyA=t=>{const o=OB()[t.dataset.o];if(!t.value)return;o.a=t.value;if(o.b<o.a)o.b=o.a;o.k='';ve()};I.kyB=t=>{const o=OB()[t.dataset.o];if(!t.value)return;o.b=t.value;if(o.a>o.b)o.a=o.b;o.k='';ve()};
-/* Giữ kết quả 2 phút để đỡ tốn lượt đọc Firebase; có phiếu mới thì tự xóa */
-async function layPhieu(a,b){const k=a+b;S.cache??={};const c=S.cache[k];if(c&&Date.now()-c.t<12e4)return c.d;const d=await K.phieu(dau(a),cuoi(b));(S.cache??={})[k]={t:Date.now(),d};return d}
+/* Giữ kết quả 20 giây; có phiếu mới thì tự xóa */
+async function layPhieu(a,b){const k=a+b;S.cache??={};const c=S.cache[k];if(c&&Date.now()-c.t<2e4)return c.d;const d=await K.phieu(dau(a),cuoi(b));(S.cache??={})[k]={t:Date.now(),d};return d}
 const bangPhieu=ds=>bang([['Mã'],['Thời gian'],['Loại'],['Đối tác / nội dung'],['Người lập'],['Giá trị','r'],['Còn nợ','r']],ds.map(d=>`<tr class="k" data-a="moPhieu" data-id="${d.id}"><td class="nw"><b>${d.id}</b></td><td class="nw">${gio(d.ts)}</td><td class="nw">${LOAI[d.type][1]}${d.st=='huy'?' <span class="tag b">Đã hủy</span>':''}${Object.values(d.ret||{}).some(x=>x>0)?' <span class="tag w">Có trả</span>':''}</td><td>${esc(d.partner?.name||d.note||(d.type=='BAN'?'Khách lẻ':''))}</td><td>${esc(d.byName||'')}</td><td class="r">${d.type=='KIEM'?d.lines.length+' hàng':tien(d.total)}</td><td class="r bad">${(d.type=='BAN'||d.type=='NHAP')&&d.dd>0?tien(d.dd):''}</td></tr>`));
 V.hd=async()=>{if(!HD.a)dat(HD,'nay');const ds=(await layPhieu(HD.a,HD.b)).filter(d=>ql()||['BAN','TRA','THU'].includes(d.type));HD.ds=ds;return`<div class="bar"><h1>Chứng từ</h1>${chonKy(HD,'hd')}</div><div class="bar"><select data-c="hdT" aria-label="Loại chứng từ"><option value="">Tất cả loại</option>${Object.entries(LOAI).filter(([k])=>ql()||['BAN','TRA','THU'].includes(k)).map(([k,v])=>`<option value="${k}" ${k==HD.t?'selected':''}>${v[1]}</option>`).join('')}</select><input class="s" data-i="hdQ" placeholder="Tìm mã chứng từ, khách hàng, tên hàng" value="${esc(HD.q)}">${ql()?'<button data-a="thuChi" data-v="THU">Phiếu thu</button><button data-a="thuChi" data-v="CHI">Phiếu chi</button>':''}<button data-a="lai">Tải lại</button></div><div id="hdl"></div>`};
 V.hd.sau=()=>{const q=kd(HD.q),r=HD.ds.filter(d=>(!HD.t||d.type==HD.t)&&(!q||kd([d.id,d.partner?.name,d.partner?.phone,d.nk?.name,d.note,...(d.lines||[]).map(l=>l.name)].join(' ')).includes(q)));$('#hdl').innerHTML=`<div class="mut sm" style="margin-bottom:6px">${r.length} chứng từ</div>`+bangPhieu(r.slice(0,500))};
@@ -2943,8 +2991,8 @@ function gomHang(ds){const m={};for(const d of ds){const s=d.type=='BAN'?1:-1,ti
 /* ===== BÁO CÁO ===== */
 const R={a:null,b:null,t:'ban',xem:'tong',nk:'',sp:''},BC={ban:'Bán hàng',hang:'Theo hàng hóa',nk:'Người kê',nguoi:'Người bán, khách',tien:'Thu chi cuối ngày',xnt:'Xuất nhập tồn',nhap:'Nhập hàng',don:'Thuốc kê đơn',han:'Hạn dùng'};
 V.bc=async()=>{
-  if(!R.a)dat(R,'nay');const kyNgay=Math.round((dau(R.b)-dau(R.a))/864e5)+1;
-  if(K.ten=='firebase'&&kyNgay>92&&R.dongY!=R.a+R.b){if(!await hoi(`Báo cáo ${kyNgay} ngày sẽ đọc toàn bộ chứng từ trong kỳ và tốn nhiều lượt đọc Firebase (gói miễn phí có hạn mức theo ngày).`,'Vẫn xem')){dat(R,'thang')}else R.dongY=R.a+R.b}
+  if(!R.a)dat(R,'nay');const kyNgay=K.ten=='firebase'?K.ngayThieu(dau(R.a)):0;
+  if(kyNgay>92&&R.dongY!=R.a+R.b){if(!await hoi(`Máy này chưa có chứng từ của khoảng ${kyNgay} ngày trong kỳ, phải tải một lần từ Firebase và tốn nhiều lượt đọc trong ngày (gói miễn phí có 50.000 lượt). Nên làm ngoài giờ bán.`,'Vẫn xem')){dat(R,'thang')}else R.dongY=R.a+R.b}
   const x=await BCF[R.t]();R.x=x;return`<div class="bar"><h1>Báo cáo</h1>${R.t=='han'?'':chonKy(R,'bc')}</div><div class="bar"><div class="tabs">${Object.entries(BC).map(([k,v])=>`<button data-a="bcT" data-v="${k}" class="${R.t==k?'on':''}">${v}</button>`).join('')}</div><button data-a="bcEx" style="margin-left:auto">Xuất Excel</button></div>${x.loc||''}<div id="bcb">${bcThan(x)}</div>`};
 const bcThan=x=>`${x.dau||''}${bang(x.cot.map(c=>[c[0],c[1]?'r':'']),x.dong.slice(0,1000).map(r=>`<tr>${r.map((v,i)=>`<td class="${x.cot[i][1]?'r':''}">${o(v,x.cot[i][1])}</td>`).join('')}</tr>`),{trong:'Không có số liệu trong kỳ này',chan:x.tong&&x.dong.length?`<tr>${x.tong.map((v,i)=>`<td class="${x.cot[i][1]?'r':''}">${o(v,x.cot[i][1])}</td>`).join('')}</tr>`:''})}${x.dong.length>1000?'<div class="mut" style="margin-top:8px">Đang hiện 1.000 dòng đầu. Xuất Excel để xem đủ.</div>':''}`;
 const o=(v,k)=>typeof v!='number'?esc(v):k=='s'?sl(v):k=='%'?nf2.format(v)+'%':k=='g'?gia(v):tien(v);
@@ -2987,7 +3035,7 @@ const BCF={
 /* ===== CÀI ĐẶT ===== */
 V.cd=()=>`<div class="bar"><h1>Cài đặt</h1>${K.ten=='firebase'?'<button data-a="doiMK">Đổi mật khẩu</button><button data-a="thoat">Đăng xuất</button>':''}</div><div class="grid g2">${chu()?`<div class="card"><h2>Thông tin nhà thuốc</h2><div class="grid" id="tt1">${F('ten','Tên nhà thuốc',cd('ten'))}${F('dc','Địa chỉ',cd('dc'))}${F('dt','Điện thoại',cd('dt'))}${F('chan','Lời cuối hóa đơn',cd('chan'))}<label class="f"><span>Khổ giấy in hóa đơn</span><select name="kho">${[['80','80 mm'],['58','58 mm'],['A5','A5']].map(k=>`<option value="${k[0]}" ${cd('kho')==k[0]?'selected':''}>${k[1]}</option>`).join('')}</select></label>${F('can','Báo cận hạn trước (ngày)',cd('can'),'type="number" min="1"')}<label><input type="checkbox" name="am" ${cd('am')?'checked':''}> Cho bán khi tồn không đủ (tồn âm)</label></div></div>
 <div class="card"><h2>Tài khoản nhận chuyển khoản</h2><div class="grid" id="tt2"><label class="f"><span>Ngân hàng</span><select name="nh"><option value="">Chưa dùng mã QR</option>${Object.entries(NH).sort((a,b)=>a[1].localeCompare(b[1])).map(([k,v])=>`<option value="${k}" ${cd('nh')==k?'selected':''}>${v}</option>`).join('')}</select></label>${F('stk','Số tài khoản',cd('stk'),'inputmode="numeric"')}${F('ctk','Tên chủ tài khoản',cd('ctk'))}</div><div class="sm mut" style="margin:10px 0 14px">Mã QR kèm sẵn số tiền. Quét thử một lần bằng app ngân hàng và kiểm tra tên người nhận trước khi dùng thật.</div><button class="p" data-a="luuCD">Lưu cài đặt</button></div>
-<div class="card"><h2>Firebase</h2>${K.ten=='firebase'?`<div>Đang dùng dự án <b>${esc(K.cfg.projectId)}</b>.</div><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button data-a="taiCfg">Tải firebase-config.js</button>${LS.get('cfg')?'<button class="d" data-a="boFB">Ngắt trên máy này</button>':''}</div><div class="sm mut" style="margin-top:8px">Đặt file này cạnh index.html trên web để các máy khác tự kết nối.</div>`:`<div>Đang dùng thử: dữ liệu chỉ nằm trong trình duyệt của máy này.</div><div style="margin:10px 0">Dán đoạn <code>firebaseConfig</code> lấy từ Firebase Console:</div><textarea id="cfg" rows="7" placeholder='{ apiKey: "…", authDomain: "…", projectId: "…" }'></textarea><button class="p" data-a="noiFB" style="margin-top:8px">Kết nối Firebase</button>`}</div>
+<div class="card"><h2>Firebase</h2>${K.ten=='firebase'?`<div>Đang dùng dự án <b>${esc(K.cfg.projectId)}</b>.</div><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button data-a="taiCfg">Tải firebase-config.js</button>${LS.get('cfg')?'<button class="d" data-a="boFB">Ngắt trên máy này</button>':''}</div><div class="sm mut" style="margin-top:8px">Đặt file này cạnh index.html trên web để các máy khác tự kết nối.</div><div style="margin-top:12px"><button data-a="taiSo">Tải lại chứng từ từ đầu</button><div class="sm mut" style="margin-top:4px">Chỉ dùng khi báo cáo trên máy này khác máy khác. Dữ liệu trên Firebase không đổi.</div></div>`:`<div>Đang dùng thử: dữ liệu chỉ nằm trong trình duyệt của máy này.</div><div style="margin:10px 0">Dán đoạn <code>firebaseConfig</code> lấy từ Firebase Console:</div><textarea id="cfg" rows="7" placeholder='{ apiKey: "…", authDomain: "…", projectId: "…" }'></textarea><button class="p" data-a="noiFB" style="margin-top:8px">Kết nối Firebase</button>`}</div>
 <div class="card"><h2>Sao lưu</h2><div class="mut" style="margin-bottom:10px">File sao lưu gồm danh mục, chứng từ, đối tác và cài đặt. Dùng để chuyển dữ liệu dùng thử lên Firebase.</div><div style="display:flex;gap:8px;flex-wrap:wrap"><button data-a="saoLuu">Tải bản sao lưu</button><button data-a="phucHoi">Phục hồi từ file</button>${K.ten=='may'?'<button class="d" data-a="xoaHet">Xóa hết dữ liệu dùng thử</button>':''}</div></div>
 ${K.ten=='firebase'?`<div class="card" style="grid-column:1/-1"><h2>Nhân viên</h2>${bang([['Tên'],['Email'],['Quyền'],['Trạng thái'],['']],S.nv.map(n=>`<tr><td><b>${esc(n.name)}</b></td><td>${esc(n.email)}</td><td>${{chu:'Chủ',quanly:'Quản lý',banhang:'Bán hàng'}[n.role]}</td><td>${n.active?'<span class="tag o">Đang dùng</span>':'<span class="tag b">Đã khóa</span>'}</td><td class="r">${n.role=='chu'?'':`<button data-a="nvQuyen" data-id="${n.id}">Đổi sang ${n.role=='quanly'?'Bán hàng':'Quản lý'}</button> <button data-a="nvKhoa" data-id="${n.id}">${n.active?'Khóa':'Mở khóa'}</button>`}</td></tr>`))}<button data-a="nvThem" style="margin-top:10px">+ Thêm nhân viên</button><div class="sm mut" style="margin-top:8px">Bán hàng: bán, nhận trả hàng, thu nợ; không sửa giá, không xem giá vốn và báo cáo. Quản lý: làm mọi việc trừ cài đặt và nhân viên.</div></div>`:''}`:`<div class="card">Tài khoản: <b>${esc(S.u.name)}</b><br>Quyền: ${S.u.role=='quanly'?'Quản lý':'Bán hàng'}</div>`}</div>`;
 A.luuCD=async()=>{const d={...lay($('#tt1')),...lay($('#tt2'))};d.can=+d.can||90;d.stk=d.stk.replace(/\s/g,'');if(!d.ten)throw Error('Chưa nhập tên nhà thuốc');await K.commit([{t:'set',c:'caidat',id:'chung',d:{...S.cd,...d,id:undefined}}].map(o=>(delete o.d.id,o)));toast('Đã lưu cài đặt')};
@@ -2995,6 +3043,7 @@ function docCfg(s){const r={};for(const k of['apiKey','authDomain','projectId','
 A.noiFB=async()=>{const c=docCfg($('#cfg').value);if(S.sp.size&&!await hoi('Dữ liệu dùng thử không tự chuyển lên Firebase. Nếu cần giữ, hãy tải bản sao lưu trước rồi phục hồi sau khi đăng nhập.','Kết nối luôn'))return;LS.set('cfg',c);location.reload()};
 A.boFB=async()=>{if(await hoi('Máy này sẽ quay về bản dùng thử. Dữ liệu trên Firebase không bị xóa.','Ngắt',1)){LS.del('cfg');location.reload()}};
 A.taiCfg=()=>taiVe('firebase-config.js','window.FIREBASE_CONFIG = '+JSON.stringify(K.cfg,null,2)+';\n','text/javascript');
+A.taiSo=async()=>{if(!K.so)return;if(K.cho)throw Error('Còn thao tác chưa gửi lên Firebase, chờ đồng bộ xong đã');if(!navigator.onLine)throw Error('Cần có mạng');if(await hoi('Xóa bản chứng từ lưu trên máy này và tải lại khi mở báo cáo?','Tải lại')){await K.xoaSo();toast('Đã xóa bản trên máy, mở báo cáo để tải lại')}};
 A.saoLuu=async()=>{const o={loai:'nhathuoc',ngay:Date.now()};for(const c of['sanpham','doitac','phieu','caidat'])o[c]=(await K.het(c)).map(d=>{const x={...d};delete x._k;delete x._n;return x});taiVe('SaoLuu_NhaThuoc_'+nay()+'.json',JSON.stringify(o));toast(`Đã sao lưu ${o.sanpham.length} hàng, ${o.phieu.length} chứng từ`)};
 A.phucHoi=async()=>{const f=await chonTep('.json');if(!f)return;const o=JSON.parse(await f.text());if(o.loai!='nhathuoc')throw Error('Đây không phải file sao lưu của app này');if(!await hoi(`Phục hồi bản ngày ${gio(o.ngay)}: ${o.sanpham.length} hàng, ${o.phieu.length} chứng từ, ${o.doitac.length} đối tác. Mục trùng mã sẽ bị ghi đè, kể cả tồn kho.`,'Phục hồi',1))return;const ops=['sanpham','doitac','phieu','caidat'].flatMap(c=>o[c].map(({id,...d})=>({t:'set',c,id,d})));for(let i=0;i<ops.length;i+=200){await K.commit(ops.slice(i,i+200),true);toast(`Đã ghi ${Math.min(i+200,ops.length)}/${ops.length}`)}S.cache=null;khung();ve()};
 A.xoaHet=async()=>{if(await hoi('Xóa toàn bộ hàng hóa, chứng từ và đối tác trong bản dùng thử? Không lấy lại được.','Xóa hết',1)){await K.xoaHet();for(const k of['gio','nhap','kiem'])LS.del(k);location.reload()}};
